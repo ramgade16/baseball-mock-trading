@@ -10,7 +10,13 @@ Requirements: Python 3.10+, numpy
     pip install numpy
 
 Usage:
-    python final_model.py run
+    python final_model.py run --skip-fetch          # settlement TVs only
+    python final_model.py run-all --skip-fetch     # settlement + one-week + spreads
+    python final_model.py trades                   # enter weekly trades (cumulative)
+    python final_model.py positions                # show saved positions
+    python final_model.py one-week --skip-fetch    # one-week TV forecast
+    python final_model.py spreads --skip-fetch     # baskets + middle spreads
+
     python final_model.py run --simulations 50000 --output-dir ./output
 
     python final_model.py standings
@@ -31,9 +37,11 @@ import re
 import statistics
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from itertools import combinations
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -1651,6 +1659,15 @@ def main() -> None:
 
 BUCKET_VALUES = (0, 25, 50, 75, 100)
 DEFAULT_SIMULATIONS = 50_000
+DEFAULT_ONE_WEEK_OUTER = 1_000
+DEFAULT_ONE_WEEK_INNER = 500
+BOUNDARY_TV_LEVELS = (0, 25, 50, 75, 100)
+BOUNDARY_PROXIMITY = 15.0
+TOP_TWO_STRUCTURAL_SUM = 175.0
+BASKET_EDGE_BUFFER = 5.0
+P_BOTTOM_VALID_MIN = 0.70
+P_TOP2_175_MIN = 0.70
+SESSION_TZ = ZoneInfo("America/New_York")
 ProbSource = Literal["espn", "model", "combined"]
 PROB_SOURCES: tuple[ProbSource, ...] = ("espn", "model", "combined")
 PROB_SOURCE_LABELS: dict[ProbSource, str] = {
@@ -1871,12 +1888,8 @@ def _games_from_combined(
     return games
 
 
-def _simulate_once(
-    teams: dict[str, TeamSnapshot],
-    games: list[RemainingGame],
-    rng: np.random.Generator,
-) -> dict[str, float]:
-    state = {
+def _copy_team_state(teams: dict[str, TeamSnapshot]) -> dict[str, TeamSnapshot]:
+    return {
         name: TeamSnapshot(
             name=team.name,
             division=team.division,
@@ -1887,6 +1900,12 @@ def _simulate_once(
         for name, team in teams.items()
     }
 
+
+def _apply_games(
+    state: dict[str, TeamSnapshot],
+    games: list[RemainingGame],
+    rng: np.random.Generator,
+) -> dict[str, TeamSnapshot]:
     for game in games:
         if rng.random() < game.home_win_prob:
             state[game.home_team] = TeamSnapshot(
@@ -1918,8 +1937,25 @@ def _simulate_once(
                 wins=state[game.home_team].wins,
                 losses=state[game.home_team].losses + 1,
             )
+    return state
 
-    return assign_settlement_payouts(state)
+
+def _simulate_payouts_from_state(
+    state: dict[str, TeamSnapshot],
+    games: list[RemainingGame],
+    rng: np.random.Generator,
+) -> dict[str, float]:
+    working = _copy_team_state(state)
+    _apply_games(working, games, rng)
+    return assign_settlement_payouts(working)
+
+
+def _simulate_once(
+    teams: dict[str, TeamSnapshot],
+    games: list[RemainingGame],
+    rng: np.random.Generator,
+) -> dict[str, float]:
+    return _simulate_payouts_from_state(teams, games, rng)
 
 
 def _split_payout_to_buckets(payout: float) -> dict[int, float]:
@@ -2188,6 +2224,1038 @@ def save_all_settlement_results(
         )
 
 
+
+# ========================================================================
+# One-week TV forecast & spreads/baskets
+# ========================================================================
+
+def next_session_datetime(*, now: datetime | None = None) -> datetime:
+    if now is None:
+        now = datetime.now(SESSION_TZ)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=SESSION_TZ)
+    else:
+        now = now.astimezone(SESSION_TZ)
+    days_since_monday = now.weekday()
+    this_monday = now.date() - timedelta(days=days_since_monday)
+    candidate = datetime.combine(this_monday, time(16, 0), tzinfo=SESSION_TZ)
+    if now < candidate:
+        return candidate
+    return candidate + timedelta(days=7)
+
+
+def _split_week_and_remaining_games(
+    combined_probs: list[CombinedWinProbability],
+    team_names: set[str],
+    *,
+    start_date: date,
+    session_date: date,
+) -> tuple[list[RemainingGame], list[RemainingGame]]:
+    espn_games = {
+        g.game_id: g for g in _games_from_combined(combined_probs, team_names, source="espn")
+    }
+    combined_games = {
+        g.game_id: g for g in _games_from_combined(combined_probs, team_names, source="combined")
+    }
+    week_games: list[RemainingGame] = []
+    remaining_games: list[RemainingGame] = []
+    for game_id, espn_game in espn_games.items():
+        if start_date <= espn_game.game_date <= session_date:
+            week_games.append(espn_game)
+        elif espn_game.game_date > session_date:
+            combined = combined_games.get(game_id)
+            if combined is not None:
+                remaining_games.append(combined)
+    week_games.sort(key=lambda g: (g.game_date, g.game_id))
+    remaining_games.sort(key=lambda g: (g.game_date, g.game_id))
+    return week_games, remaining_games
+
+
+@dataclass(frozen=True)
+class OneWeekTVResult:
+    team: str
+    league: str
+    division: str
+    tv_today: float
+    tv_next_week: float
+    delta_tv: float
+    suggested_edge: float
+    week_games: int
+    expected_week_wins: float
+    avg_opponent_strength: float
+    nearest_boundary: str
+    p_cross_boundary: float
+    main_risk: str
+    action: str
+
+
+def _nearest_boundary_label(tv: float) -> str:
+    nearest = min(BOUNDARY_TV_LEVELS, key=lambda level: abs(level - tv))
+    labels = {0: "last place (0)", 25: ".500 line (25)", 50: "wild card (50)",
+              75: "division lead (75)", 100: "division winner (100)"}
+    return labels[nearest]
+
+
+def _is_near_boundary(tv: float) -> bool:
+    return any(abs(tv - level) <= BOUNDARY_PROXIMITY for level in BOUNDARY_TV_LEVELS)
+
+
+def _discrete_bucket(payout: float) -> int:
+    return min(BOUNDARY_TV_LEVELS, key=lambda bucket: abs(bucket - payout))
+
+
+def run_one_week_tv_forecast(
+    *,
+    teams: dict[str, TeamSnapshot],
+    combined_probs: list[CombinedWinProbability],
+    combined_settlement: list[SettlementResult],
+    start_date: date,
+    outer_simulations: int = DEFAULT_ONE_WEEK_OUTER,
+    inner_simulations: int = DEFAULT_ONE_WEEK_INNER,
+    seed: int | None = 42,
+) -> tuple[list[OneWeekTVResult], datetime]:
+    session_dt = next_session_datetime()
+    session_date = session_dt.date()
+    week_games, remaining_games = _split_week_and_remaining_games(
+        combined_probs, set(teams), start_date=start_date, session_date=session_date,
+    )
+    tv_today = {r.team: r.tv for r in combined_settlement}
+    edge = {r.team: r.suggested_edge for r in combined_settlement}
+    game_counts: dict[str, int] = defaultdict(int)
+    expected_wins: dict[str, float] = defaultdict(float)
+    opp_strength: dict[str, list[float]] = defaultdict(list)
+    for game in week_games:
+        game_counts[game.away_team] += 1
+        game_counts[game.home_team] += 1
+        expected_wins[game.away_team] += game.away_win_prob
+        expected_wins[game.home_team] += game.home_win_prob
+        opp_strength[game.away_team].append(game.home_win_prob)
+        opp_strength[game.home_team].append(game.away_win_prob)
+    avg_opp = {t: float(np.mean(v)) if v else 0.0 for t, v in opp_strength.items()}
+
+    rng = np.random.default_rng(seed)
+    tv_next_accum = {name: 0.0 for name in teams}
+    cross_counts = {name: 0 for name in teams}
+    bucket_today = {
+        n: _discrete_bucket(p) for n, p in assign_settlement_payouts(teams).items()
+    }
+    for _ in range(outer_simulations):
+        state = _copy_team_state(teams)
+        _apply_games(state, week_games, rng)
+        for name, payout in assign_settlement_payouts(state).items():
+            if _discrete_bucket(payout) != bucket_today[name]:
+                cross_counts[name] += 1
+        inner_totals = {name: 0.0 for name in teams}
+        for _ in range(inner_simulations):
+            payouts = _simulate_payouts_from_state(state, remaining_games, rng)
+            for name, payout in payouts.items():
+                inner_totals[name] += payout
+        for name in teams:
+            tv_next_accum[name] += inner_totals[name] / inner_simulations
+
+    results: list[OneWeekTVResult] = []
+    for name in sorted(teams):
+        team = teams[name]
+        tv_n = tv_next_accum[name] / outer_simulations
+        dtv = tv_n - tv_today[name]
+        wg = game_counts.get(name, 0)
+        xw = expected_wins.get(name, 0.0)
+        os_ = avg_opp.get(name, 0.0)
+        e = edge[name]
+        half = e / 2
+        if abs(dtv) <= half:
+            act = "Neutral"
+        elif dtv > half:
+            act = "Raise bid / buy bias"
+        else:
+            act = "Lower ask / sell bias"
+        sched = "tough" if os_ >= 0.55 else "easy" if os_ <= 0.45 else "mixed"
+        risk = f"Near {_nearest_boundary_label(tv_today[name])}; {sched} week ({xw:.1f} xW/{wg}G)"
+        results.append(OneWeekTVResult(
+            team=name, league=team.league, division=team.division,
+            tv_today=tv_today[name], tv_next_week=tv_n, delta_tv=dtv,
+            suggested_edge=e, week_games=wg, expected_week_wins=xw,
+            avg_opponent_strength=os_, nearest_boundary=_nearest_boundary_label(tv_today[name]),
+            p_cross_boundary=cross_counts[name] / outer_simulations,
+            main_risk=risk, action=act,
+        ))
+    return results, session_dt
+
+
+def one_week_tv_table(
+    results: list[OneWeekTVResult], *, session_dt: datetime, start_date: date,
+    outer: int, inner: int, boundary_only: bool = False,
+) -> str:
+    rows = [r for r in results if _is_near_boundary(r.tv_today)] if boundary_only else results
+    rows = sorted(rows, key=lambda r: abs(r.delta_tv), reverse=True)
+    title = "One-week TV (ESPN week + combined remainder)"
+    if boundary_only:
+        title += " — near boundaries"
+    lines = [
+        title,
+        f"Window: {start_date} → {session_dt.date()} (session {session_dt.strftime('%A %I:%M %p %Z')})",
+        f"Outer: {outer:,}  Inner: {inner:,}",
+        f"{'Team':<14} {'TV':>5} {'E[TV]':>6} {'dTV':>6} {'Edge':>5} {'WkG':>4} {'xW':>4} {'P(x)':>5} {'Action':<22} Risk",
+        "-" * 110,
+    ]
+    for r in rows:
+        lines.append(
+            f"{r.team:<14} {r.tv_today:>5.1f} {r.tv_next_week:>6.1f} {r.delta_tv:>+6.1f} "
+            f"{r.suggested_edge:>5.1f} {r.week_games:>4d} {r.expected_week_wins:>4.1f} "
+            f"{r.p_cross_boundary:>4.0%} {r.action:<22} {r.main_risk}"
+        )
+    return "\n".join(lines)
+
+
+def save_one_week_tv_csv(results: list[OneWeekTVResult], path: str) -> None:
+    fields = ["team", "league", "division", "tv_today", "tv_next_week", "delta_tv",
+              "suggested_edge", "week_games", "expected_week_wins", "avg_opponent_strength",
+              "nearest_boundary", "p_cross_boundary", "main_risk", "action"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in results:
+            w.writerow({k: getattr(r, k) for k in fields})
+
+
+def load_one_week_tv_csv(path: str) -> list[OneWeekTVResult]:
+    results: list[OneWeekTVResult] = []
+    with open(path, encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            results.append(OneWeekTVResult(
+                team=row["team"], league=row["league"], division=row["division"],
+                tv_today=float(row["tv_today"]), tv_next_week=float(row["tv_next_week"]),
+                delta_tv=float(row["delta_tv"]), suggested_edge=float(row["suggested_edge"]),
+                week_games=int(row["week_games"]),
+                expected_week_wins=float(row["expected_week_wins"]),
+                avg_opponent_strength=float(row["avg_opponent_strength"]),
+                nearest_boundary=row["nearest_boundary"],
+                p_cross_boundary=float(row["p_cross_boundary"]),
+                main_risk=row["main_risk"], action=row["action"],
+            ))
+    return results
+
+
+# ---- Spreads / baskets ----
+
+def _teams_by_division(teams: dict[str, TeamSnapshot]) -> dict[str, list[str]]:
+    d: dict[str, list[str]] = defaultdict(list)
+    for t in teams.values():
+        d[t.division].append(t.name)
+    return {k: sorted(v) for k, v in d.items()}
+
+
+def collect_combined_simulation_paths(
+    teams: dict[str, TeamSnapshot],
+    combined_probs: list[CombinedWinProbability],
+    simulations: int,
+    seed: int,
+) -> list[tuple[dict[str, TeamSnapshot], dict[str, float]]]:
+    games = _games_from_combined(combined_probs, set(teams), source="combined")
+    rng = np.random.default_rng(seed)
+    paths = []
+    for _ in range(simulations):
+        state = _copy_team_state(teams)
+        _apply_games(state, games, rng)
+        paths.append((state, assign_settlement_payouts(state)))
+    return paths
+
+
+def _is_playoff_payout(p: float) -> bool:
+    return p >= 74.99 or np.isclose(p, 66.66666666666667, atol=0.01)
+
+
+def _is_exact_bottom_two_pair(state: dict[str, TeamSnapshot], a: str, b: str) -> bool:
+    div_teams = [t for t in state.values() if t.division == state[a].division]
+    ta, tb = state[a], state[b]
+    for t in div_teams:
+        if t.name in (a, b):
+            continue
+        if _sort_key(t) > _sort_key(ta) or _sort_key(t) > _sort_key(tb):
+            continue
+        if _same_record(t, ta) or _same_record(t, tb):
+            return False
+        return False
+    return True
+
+
+def _is_exact_top_two_pair(state: dict[str, TeamSnapshot], a: str, b: str) -> bool:
+    div_teams = [t for t in state.values() if t.division == state[a].division]
+    ta, tb = state[a], state[b]
+    for t in div_teams:
+        if t.name in (a, b):
+            continue
+        if _sort_key(t) < _sort_key(ta) and _sort_key(t) < _sort_key(tb):
+            continue
+        if _same_record(t, ta) or _same_record(t, tb):
+            return False
+        return False
+    return True
+
+
+def _bottom_payout_ok(pa: float, pb: float) -> tuple[bool, bool, bool]:
+    if _is_playoff_payout(pa) or _is_playoff_payout(pb):
+        return False, False, False
+    total = pa + pb
+    if np.isclose(total, 25.0, atol=0.01):
+        low, mid = (0.0, 12.5), (25.0,)
+        has_low = any(np.isclose(p, x, atol=0.01) for p in (pa, pb) for x in low)
+        has_mid = any(np.isclose(p, x, atol=0.01) for p in (pa, pb) for x in mid)
+        tied = np.isclose(pa, 12.5, atol=0.01) and np.isclose(pb, 12.5, atol=0.01)
+        return ((has_low and has_mid) or tied), True, False
+    if np.isclose(total, 50.0, atol=0.01):
+        ok = any(np.isclose(p, 0.0, atol=0.01) for p in (pa, pb)) and any(
+            np.isclose(p, 50.0, atol=0.01) for p in (pa, pb))
+        return ok, False, ok
+    return False, False, False
+
+
+def _top_payout_ok(pa: float, pb: float) -> bool:
+    if not np.isclose(pa + pb, TOP_TWO_STRUCTURAL_SUM, atol=0.01):
+        return False
+    o = sorted((pa, pb), reverse=True)
+    return (np.isclose(o[0], 100, atol=0.01) and np.isclose(o[1], 75, atol=0.01)) or (
+        np.isclose(o[0], 87.5, atol=0.01) and np.isclose(o[1], 87.5, atol=0.01))
+
+
+@dataclass(frozen=True)
+class BasketPairStats:
+    team_a: str
+    team_b: str
+    basket_tv: float
+    basket_sd: float
+    p_valid: float
+    p_sum_25: float
+    p_sum_50: float
+    p_sum_175: float
+
+
+@dataclass(frozen=True)
+class BottomTwoBasketResult:
+    division: str
+    team_a: str
+    team_b: str
+    tv_a: float
+    tv_b: float
+    market_sum_proxy: float
+    basket_tv: float
+    basket_sd: float
+    p_valid_bottom_two: float
+    p_sum_25: float
+    p_sum_50: float
+    action: str
+
+
+@dataclass(frozen=True)
+class TopTwoBasketResult:
+    division: str
+    team_a: str
+    team_b: str
+    tv_a: float
+    tv_b: float
+    market_sum_proxy: float
+    basket_tv: float
+    basket_sd: float
+    p_sum_175: float
+    action: str
+
+
+@dataclass(frozen=True)
+class MiddleSpreadResult:
+    division: str
+    long_team: str
+    short_team: str
+    spread_ev_today: float
+    spread_sd_today: float
+    long_sd: float
+    short_sd: float
+    spread_ev_next_week: float
+    delta_spread_ev: float
+    one_week_divergence: float
+    correlation: float
+    action: str
+
+
+@dataclass(frozen=True)
+class SpreadsForecastOutput:
+    bottom_two: list[BottomTwoBasketResult]
+    top_two: list[TopTwoBasketResult]
+    middle_spreads: list[MiddleSpreadResult]
+    simulations: int
+
+
+def _analyze_bottom(paths, a, b) -> BasketPairStats:
+    totals, valid, s25, s50 = [], 0, 0, 0
+    for state, pay in paths:
+        totals.append(pay[a] + pay[b])
+        if not _is_exact_bottom_two_pair(state, a, b):
+            continue
+        ok, is25, is50 = _bottom_payout_ok(pay[a], pay[b])
+        if not ok:
+            continue
+        valid += 1
+        s25 += int(is25)
+        s50 += int(is50)
+    n = len(paths)
+    arr = np.array(totals, dtype=float)
+    return BasketPairStats(a, b, float(arr.mean()), float(arr.std()), valid / n, s25 / n, s50 / n, 0.0)
+
+
+def _analyze_top(paths, a, b) -> BasketPairStats:
+    totals, v175 = [], 0
+    for state, pay in paths:
+        totals.append(pay[a] + pay[b])
+        if _is_exact_top_two_pair(state, a, b) and _top_payout_ok(pay[a], pay[b]):
+            v175 += 1
+    n = len(paths)
+    arr = np.array(totals, dtype=float)
+    return BasketPairStats(a, b, float(arr.mean()), float(arr.std()), 0.0, 0.0, 0.0, v175 / n)
+
+
+def _settlement_results_from_paths(
+    paths: list[tuple[dict[str, TeamSnapshot], dict[str, float]]],
+    teams: dict[str, TeamSnapshot],
+    *,
+    prob_source: ProbSource = "combined",
+) -> list[SettlementResult]:
+    """Derive per-team settlement stats from stored simulation paths."""
+    if not paths:
+        return []
+    samples_by_team = {
+        name: np.array([payouts[name] for _, payouts in paths], dtype=float)
+        for name in teams
+    }
+    results: list[SettlementResult] = []
+    for team_name in sorted(teams):
+        samples = samples_by_team[team_name]
+        bucket_probs = _bucket_probs_from_samples(samples)
+        tv = float(np.mean(samples))
+        payout_sd = float(np.std(samples))
+        tier = _risk_tier(payout_sd, bucket_probs)
+        edge = _suggested_edge(payout_sd, bucket_probs)
+        raw_bid, raw_ask, bid, ask = _compute_quote(tv, edge)
+        team = teams[team_name]
+        results.append(
+            SettlementResult(
+                prob_source=prob_source,
+                team=team_name,
+                league=team.league,
+                division=team.division,
+                tv=tv,
+                payout_sd=payout_sd,
+                risk_tier=tier,
+                suggested_edge=edge,
+                raw_bid=raw_bid,
+                raw_ask=raw_ask,
+                bid=bid,
+                ask=ask,
+                p0=bucket_probs[0],
+                p25=bucket_probs[25],
+                p50=bucket_probs[50],
+                p75=bucket_probs[75],
+                p100=bucket_probs[100],
+            )
+        )
+    return results
+
+
+def _basket_action(market: float, basket_tv: float, p_ok: float, thresh: float) -> str:
+    if p_ok < thresh:
+        return "Not structural — relationship unreliable"
+    edge = market - basket_tv
+    if abs(edge) <= BASKET_EDGE_BUFFER:
+        return f"Near fair vs E[sum]={basket_tv:.1f}"
+    return f"Market {market:.0f} vs E[sum] {basket_tv:.1f} — {'sell' if edge > 0 else 'buy'} basket"
+
+
+def run_spreads_forecast(
+    *,
+    teams: dict[str, TeamSnapshot],
+    combined_probs: list[CombinedWinProbability],
+    one_week_results: list[OneWeekTVResult],
+    simulations: int = DEFAULT_SIMULATIONS,
+    seed: int = 42,
+) -> tuple[SpreadsForecastOutput, list[SettlementResult]]:
+    """Run spreads/baskets from one path simulation plus one-week TV for middle spreads."""
+    one_week = {r.team: r for r in one_week_results}
+    print(f"Running combined path simulation ({simulations:,} sims)...")
+    paths = collect_combined_simulation_paths(teams, combined_probs, simulations, seed + 200)
+    combined_settlement = _settlement_results_from_paths(paths, teams)
+    settlement = {r.team: r for r in combined_settlement}
+    samples = {n: np.array([p[n] for _, p in paths], dtype=float) for n in teams}
+
+    bottom_two: list[BottomTwoBasketResult] = []
+    for div_teams in _teams_by_division(teams).values():
+        if len(div_teams) < 2:
+            continue
+        best, best_score = None, -1.0
+        for a, b in combinations(div_teams, 2):
+            st = _analyze_bottom(paths, a, b)
+            if st.p_valid < P_BOTTOM_VALID_MIN:
+                continue
+            score = st.p_valid - 0.01 * st.basket_sd
+            if score > best_score:
+                best_score, best = score, st
+        if best:
+            m = settlement[best.team_a].tv + settlement[best.team_b].tv
+            bottom_two.append(BottomTwoBasketResult(
+                teams[best.team_a].division, best.team_a, best.team_b,
+                settlement[best.team_a].tv, settlement[best.team_b].tv, m,
+                best.basket_tv, best.basket_sd, best.p_valid, best.p_sum_25, best.p_sum_50,
+                _basket_action(m, best.basket_tv, best.p_valid, P_BOTTOM_VALID_MIN),
+            ))
+
+    top_two: list[TopTwoBasketResult] = []
+    for div_teams in _teams_by_division(teams).values():
+        if len(div_teams) < 2:
+            continue
+        best, best_score = None, -1.0
+        for a, b in combinations(div_teams, 2):
+            st = _analyze_top(paths, a, b)
+            if st.p_sum_175 < P_TOP2_175_MIN:
+                continue
+            score = st.p_sum_175 - 0.01 * st.basket_sd
+            if score > best_score:
+                best_score, best = score, st
+        if best:
+            m = settlement[best.team_a].tv + settlement[best.team_b].tv
+            top_two.append(TopTwoBasketResult(
+                teams[best.team_a].division, best.team_a, best.team_b,
+                settlement[best.team_a].tv, settlement[best.team_b].tv, m,
+                best.basket_tv, best.basket_sd, best.p_sum_175,
+                _basket_action(m, best.basket_tv, best.p_sum_175, P_TOP2_175_MIN),
+            ))
+
+    excluded = {tuple(sorted((r.team_a, r.team_b))) for r in bottom_two}
+    middle: list[MiddleSpreadResult] = []
+    cands: list[tuple[str, str, float]] = []
+    for div_teams in _teams_by_division(teams).values():
+        near = [n for n in div_teams if _is_near_boundary(settlement[n].tv)]
+        for a, b in combinations(near, 2):
+            if tuple(sorted((a, b))) in excluded:
+                continue
+            if a not in one_week or b not in one_week:
+                continue
+            corr = float(np.corrcoef(samples[a], samples[b])[0, 1])
+            if corr > -0.15:
+                continue
+            div = abs(one_week[a].delta_tv - one_week[b].delta_tv) * (0.5 - corr)
+            if div <= 0:
+                continue
+            long_t, short_t = (a, b) if one_week[a].delta_tv >= one_week[b].delta_tv else (b, a)
+            cands.append((long_t, short_t, div))
+    cands.sort(key=lambda x: x[2], reverse=True)
+    for long_t, short_t, _ in cands[:6]:
+        spread = samples[long_t] - samples[short_t]
+        ev = float(spread.mean())
+        sd = float(spread.std())
+        lsd, ssd = float(samples[long_t].std()), float(samples[short_t].std())
+        delta_x = one_week[long_t].delta_tv - one_week[short_t].delta_tv
+        ev_n = ev + delta_x
+        corr = float(np.corrcoef(samples[long_t], samples[short_t])[0, 1])
+        prot = "limited" if sd >= min(lsd, ssd) * 0.95 else "spread lowers SD"
+        act = f"One-week spread {'widening' if delta_x > 2 else 'narrowing' if delta_x < -2 else 'flat'} ({delta_x:+.1f}); {prot}"
+        middle.append(MiddleSpreadResult(
+            teams[long_t].division, long_t, short_t, ev, sd, lsd, ssd, ev_n, delta_x, delta_x, corr, act,
+        ))
+
+    return SpreadsForecastOutput(bottom_two, top_two, middle, simulations), combined_settlement
+
+
+def spreads_forecast_table(output: SpreadsForecastOutput) -> str:
+    lines = [
+        f"Spreads & baskets (combined, {output.simulations:,} season sims)",
+        "",
+        "Bottom-two (bottom 2 in division → sum 25 or 50)",
+        f"{'Division':<26} {'Pair':<24} {'TVs':>9} {'E[Sum]':>7} {'SD':>5} {'P(val)':>6} {'P25':>5} {'P50':>5} Action",
+    ]
+    for r in output.bottom_two:
+        lines.append(
+            f"{r.division:<26} {r.team_a}+{r.team_b:<16} "
+            f"{r.tv_a:.0f}+{r.tv_b:.0f}={r.market_sum_proxy:.0f} "
+            f"{r.basket_tv:>7.1f} {r.basket_sd:>5.1f} {r.p_valid_bottom_two:>5.0%} "
+            f"{r.p_sum_25:>4.0%} {r.p_sum_50:>4.0%} {r.action}"
+        )
+    if not output.bottom_two:
+        lines.append("(none)")
+    lines += ["", "Top-two (division winner 100 + wild card 75 = 175)",
+              f"{'Division':<26} {'Pair':<24} {'TVs':>9} {'E[Sum]':>7} {'SD':>5} {'P175':>6} Action"]
+    for r in output.top_two:
+        lines.append(
+            f"{r.division:<26} {r.team_a}+{r.team_b:<16} "
+            f"{r.tv_a:.0f}+{r.tv_b:.0f}={r.market_sum_proxy:.0f} "
+            f"{r.basket_tv:>7.1f} {r.basket_sd:>5.1f} {r.p_sum_175:>5.0%} {r.action}"
+        )
+    if not output.top_two:
+        lines.append("(none)")
+    lines += ["", "Middle spreads (long/short; ΔX from one-week TV forecast)",
+              f"{'Long':<12} {'Short':<12} {'E[X]':>6} {'SD':>5} {'ΔX':>6} {'E[X+]':>6} {'Corr':>6} Action"]
+    for r in output.middle_spreads:
+        lines.append(
+            f"{r.long_team:<12} {r.short_team:<12} {r.spread_ev_today:>+6.1f} {r.spread_sd_today:>5.1f} "
+            f"{r.delta_spread_ev:>+6.1f} {r.spread_ev_next_week:>+6.1f} {r.correlation:>6.2f} {r.action}"
+        )
+    return "\n".join(lines)
+
+
+def save_spreads_forecast_csv(output: SpreadsForecastOutput, path: str) -> None:
+    fields = ["spread_type", "division", "team_a", "team_b", "long_team", "short_team",
+              "tv_a", "tv_b", "market_sum_proxy", "basket_tv", "basket_sd",
+              "p_valid_bottom_two", "p_sum_25", "p_sum_50", "p_sum_175",
+              "spread_ev_today", "spread_sd_today", "spread_ev_next_week", "delta_spread_ev",
+              "one_week_divergence", "correlation", "action"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in output.bottom_two:
+            w.writerow({"spread_type": "bottom_two", "division": r.division, "team_a": r.team_a,
+                "team_b": r.team_b, "tv_a": r.tv_a, "tv_b": r.tv_b, "market_sum_proxy": r.market_sum_proxy,
+                "basket_tv": r.basket_tv, "basket_sd": r.basket_sd, "p_valid_bottom_two": r.p_valid_bottom_two,
+                "p_sum_25": r.p_sum_25, "p_sum_50": r.p_sum_50, "action": r.action})
+        for r in output.top_two:
+            w.writerow({"spread_type": "top_two", "division": r.division, "team_a": r.team_a,
+                "team_b": r.team_b, "tv_a": r.tv_a, "tv_b": r.tv_b, "market_sum_proxy": r.market_sum_proxy,
+                "basket_tv": r.basket_tv, "basket_sd": r.basket_sd, "p_sum_175": r.p_sum_175, "action": r.action})
+        for r in output.middle_spreads:
+            w.writerow({"spread_type": "middle", "division": r.division, "long_team": r.long_team,
+                "short_team": r.short_team, "spread_ev_today": r.spread_ev_today,
+                "spread_sd_today": r.spread_sd_today, "spread_ev_next_week": r.spread_ev_next_week,
+                "delta_spread_ev": r.delta_spread_ev,
+                "one_week_divergence": r.one_week_divergence, "correlation": r.correlation, "action": r.action})
+
+
+def _load_combined_probs(output_dir: Path, combined_input: str | None) -> list[CombinedWinProbability]:
+    path = Path(combined_input) if combined_input else output_dir / "combined_probs.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"Need {path} — run settlement first or pass --probs-input")
+    return load_combined_win_probabilities_csv(str(path))
+
+
+def cmd_one_week(args: argparse.Namespace) -> None:
+    out = Path(args.output_dir)
+    combined = _load_combined_probs(out, args.probs_input)
+    season = args.season or date.today().year
+    teams = _build_team_snapshots(season=season)
+    print("Running combined settlement for TV baseline...")
+    combined_settlement = run_simulation(
+        season=season, simulations=args.settlement_sims, combined_probs=combined,
+        seed=args.seed, prob_source="combined",
+    )
+    print(f"Running one-week forecast (outer={args.outer:,}, inner={args.inner:,})...")
+    results, session_dt = run_one_week_tv_forecast(
+        teams=teams, combined_probs=combined, combined_settlement=combined_settlement,
+        start_date=date.today(), outer_simulations=args.outer,
+        inner_simulations=args.inner, seed=args.seed + 100,
+    )
+    csv_path = out / args.output
+    save_one_week_tv_csv(results, str(csv_path))
+    print(f"Saved {csv_path}")
+    print(one_week_tv_table(results, session_dt=session_dt, start_date=date.today(),
+                            outer=args.outer, inner=args.inner,
+                            boundary_only=getattr(args, "boundary_only", False)))
+    _print_portfolio_if_exists(out, combined_settlement)
+
+
+def _resolve_combined_settlement(
+    *,
+    out: Path,
+    season: int,
+    combined_probs: list[CombinedWinProbability],
+    simulations: int,
+    seed: int,
+    cached: list[SettlementResult] | None = None,
+    force_resim: bool = False,
+) -> list[SettlementResult]:
+    """Reuse in-memory or on-disk combined settlement when available."""
+    if cached is not None and not force_resim:
+        print(f"Reusing combined settlement from prior run ({len(cached)} teams)")
+        return cached
+    if not force_resim:
+        csv_path = out / "settlement_results_combined.csv"
+        loaded = _load_combined_settlement_from_csv(csv_path)
+        if loaded:
+            print(f"Loaded combined settlement from {csv_path} ({len(loaded)} teams)")
+            return loaded
+    print(f"Running combined settlement ({simulations:,} sims)...")
+    return run_simulation(
+        season=season,
+        simulations=simulations,
+        combined_probs=combined_probs,
+        seed=seed,
+        prob_source="combined",
+    )
+
+
+def cmd_spreads(args: argparse.Namespace) -> None:
+    out = Path(args.output_dir)
+    combined = _load_combined_probs(out, args.probs_input)
+    season = args.season or date.today().year
+    teams = _build_team_snapshots(season=season)
+    force_resim = getattr(args, "resim_settlement", False)
+    cached_settlement: list[SettlementResult] | None = getattr(args, "combined_settlement", None)
+    one_week_path = out / args.one_week_input
+    if one_week_path.exists():
+        print(f"Loading one-week results from {one_week_path}")
+        one_week_results = load_one_week_tv_csv(str(one_week_path))
+    else:
+        print("No one_week_tv.csv — running one-week forecast first...")
+        combined_settlement = _resolve_combined_settlement(
+            out=out,
+            season=season,
+            combined_probs=combined,
+            simulations=getattr(args, "settlement_sims", args.simulations),
+            seed=args.seed,
+            cached=cached_settlement,
+            force_resim=force_resim,
+        )
+        cached_settlement = combined_settlement
+        one_week_results, session_dt = run_one_week_tv_forecast(
+            teams=teams, combined_probs=combined, combined_settlement=combined_settlement,
+            start_date=date.today(), outer_simulations=args.one_week_outer,
+            inner_simulations=args.one_week_inner, seed=args.seed + 100,
+        )
+        print(one_week_tv_table(
+            one_week_results, session_dt=session_dt, start_date=date.today(),
+            outer=args.one_week_outer, inner=args.one_week_inner,
+            boundary_only=getattr(args, "boundary_only", False),
+        ))
+        print()
+    if not one_week_path.exists():
+        save_one_week_tv_csv(one_week_results, str(one_week_path))
+        print(f"Saved {one_week_path}")
+    output, combined_settlement = run_spreads_forecast(
+        teams=teams, combined_probs=combined,
+        one_week_results=one_week_results,
+        simulations=args.simulations, seed=args.seed,
+    )
+    csv_path = out / args.output
+    save_spreads_forecast_csv(output, str(csv_path))
+    print(f"Saved {csv_path}")
+    print(spreads_forecast_table(output))
+    _print_portfolio_if_exists(out, combined_settlement)
+
+POSITIONS_FILENAME = "positions.csv"
+TRADES_LOG_FILENAME = "trades_log.csv"
+
+
+@dataclass
+class Position:
+    team: str
+    net_position: float
+    avg_price: float
+    week_updated: str
+
+
+def _valid_team_names(*, season: int | None = None) -> set[str]:
+    if season is None:
+        season = date.today().year
+    return {snap.name for snap in _build_team_snapshots(season=season).values()}
+
+
+def _resolve_team_name(name: str, valid: set[str]) -> str | None:
+    cleaned = name.strip()
+    if not cleaned:
+        return None
+    if cleaned in valid:
+        return cleaned
+    lower = cleaned.lower()
+    exact_ci = [team for team in valid if team.lower() == lower]
+    if len(exact_ci) == 1:
+        return exact_ci[0]
+    prefix = [team for team in valid if team.lower().startswith(lower)]
+    if len(prefix) == 1:
+        return prefix[0]
+    contains = [team for team in valid if lower in team.lower()]
+    if len(contains) == 1:
+        return contains[0]
+    return None
+
+
+def _apply_trade(pos: float, avg: float, qty: float, price: float) -> tuple[float, float]:
+    """Update net position and average entry price after a trade."""
+    if qty == 0:
+        return pos, avg
+
+    new_pos = pos + qty
+    if pos == 0:
+        return (new_pos, price if new_pos != 0 else 0.0)
+
+    same_direction = (pos > 0 and qty > 0) or (pos < 0 and qty < 0)
+    if same_direction:
+        new_avg = (abs(pos) * avg + abs(qty) * price) / abs(new_pos)
+        return new_pos, new_avg
+
+    if new_pos == 0:
+        return 0.0, 0.0
+    if (pos > 0 > new_pos) or (pos < 0 < new_pos):
+        return new_pos, price
+    return new_pos, avg
+
+
+def load_positions(path: Path) -> dict[str, Position]:
+    if not path.exists():
+        return {}
+    positions: dict[str, Position] = {}
+    with open(path, newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            team = row["team"]
+            positions[team] = Position(
+                team=team,
+                net_position=float(row["net_position"]),
+                avg_price=float(row["avg_price"]),
+                week_updated=row.get("week_updated", ""),
+            )
+    return positions
+
+
+def save_positions(path: Path, positions: dict[str, Position]) -> None:
+    rows = sorted(positions.values(), key=lambda p: p.team)
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["team", "net_position", "avg_price", "week_updated"],
+        )
+        writer.writeheader()
+        for row in rows:
+            if abs(row.net_position) < 1e-9:
+                continue
+            writer.writerow(
+                {
+                    "team": row.team,
+                    "net_position": row.net_position,
+                    "avg_price": row.avg_price,
+                    "week_updated": row.week_updated,
+                }
+            )
+
+
+def append_trade_log(
+    path: Path,
+    *,
+    week_date: str,
+    team: str,
+    quantity: float,
+    price: float,
+    net_position_after: float,
+    avg_price_after: float,
+) -> None:
+    write_header = not path.exists()
+    with open(path, "a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "week_date",
+                "recorded_at",
+                "team",
+                "quantity",
+                "price",
+                "net_position_after",
+                "avg_price_after",
+            ],
+        )
+        if write_header:
+            writer.writeheader()
+        writer.writerow(
+            {
+                "week_date": week_date,
+                "recorded_at": datetime.now(SESSION_TZ).isoformat(),
+                "team": team,
+                "quantity": quantity,
+                "price": price,
+                "net_position_after": net_position_after,
+                "avg_price_after": avg_price_after,
+            }
+        )
+
+
+def portfolio_table(positions: dict[str, Position]) -> str:
+    open_positions = [p for p in positions.values() if abs(p.net_position) >= 1e-9]
+    if not open_positions:
+        return "Portfolio: (no open positions)"
+
+    lines = [
+        "Portfolio (cumulative positions)",
+        f"{'Team':<14} {'Net':>6} {'AvgPx':>7} {'Week':>12}",
+        "-" * 44,
+    ]
+    for row in sorted(open_positions, key=lambda p: p.team):
+        lines.append(
+            f"{row.team:<14} {row.net_position:>+6.0f} {row.avg_price:>7.2f} {row.week_updated:>12}"
+        )
+    return "\n".join(lines)
+
+
+def portfolio_vs_model_table(
+    positions: dict[str, Position],
+    settlement: list[SettlementResult],
+) -> str:
+    tv_by_team = {row.team: row.tv for row in settlement}
+    open_positions = [p for p in positions.values() if abs(p.net_position) >= 1e-9]
+    if not open_positions:
+        return ""
+
+    lines = [
+        "",
+        "Portfolio vs combined model TV",
+        f"{'Team':<14} {'Net':>6} {'AvgPx':>7} {'TV':>6} {'MtmPnL':>8}",
+        "-" * 46,
+    ]
+    total_pnl = 0.0
+    for row in sorted(open_positions, key=lambda p: p.team):
+        tv = tv_by_team.get(row.team)
+        if tv is None:
+            continue
+        mtm = row.net_position * (tv - row.avg_price)
+        total_pnl += mtm
+        lines.append(
+            f"{row.team:<14} {row.net_position:>+6.0f} {row.avg_price:>7.2f} "
+            f"{tv:>6.1f} {mtm:>+8.1f}"
+        )
+    lines.append(f"{'TOTAL':<14} {'':>6} {'':>7} {'':>6} {total_pnl:>+8.1f}")
+    return "\n".join(lines)
+
+
+def _print_portfolio_if_exists(output_dir: Path, settlement: list[SettlementResult] | None = None) -> None:
+    positions_path = output_dir / POSITIONS_FILENAME
+    if not positions_path.exists():
+        return
+    positions = load_positions(positions_path)
+    if not positions:
+        return
+    print()
+    print(portfolio_table(positions))
+    if settlement is not None:
+        print(portfolio_vs_model_table(positions, settlement))
+
+
+def _load_combined_settlement_from_csv(path: Path) -> list[SettlementResult]:
+    if not path.exists():
+        return []
+    return [
+        SettlementResult(
+            prob_source=row["prob_source"],
+            team=row["team"],
+            league=row["league"],
+            division=row["division"],
+            tv=float(row["tv"]),
+            payout_sd=float(row["payout_sd"]),
+            risk_tier=row["risk_tier"],
+            suggested_edge=float(row["suggested_edge"]),
+            raw_bid=float(row["raw_bid"]),
+            raw_ask=float(row["raw_ask"]),
+            bid=int(row["bid"]),
+            ask=int(row["ask"]),
+            p0=float(row["p0"]),
+            p25=float(row["p25"]),
+            p50=float(row["p50"]),
+            p75=float(row["p75"]),
+            p100=float(row["p100"]),
+        )
+        for row in csv.DictReader(open(path, encoding="utf-8"))
+        if row["prob_source"] == "combined"
+    ]
+
+
+def cmd_positions(args: argparse.Namespace) -> None:
+    out = Path(args.output_dir)
+    positions = load_positions(out / POSITIONS_FILENAME)
+    print(portfolio_table(positions))
+    if args.with_tv:
+        combined = _load_combined_settlement_from_csv(out / "settlement_results_combined.csv")
+        if combined:
+            print(portfolio_vs_model_table(positions, combined))
+
+
+def cmd_trades(args: argparse.Namespace) -> None:
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    positions_path = out / POSITIONS_FILENAME
+    log_path = out / TRADES_LOG_FILENAME
+    season = args.season or date.today().year
+    valid_teams = _valid_team_names(season=season)
+    positions = load_positions(positions_path)
+
+    week_date = args.week or next_session_datetime().date().isoformat()
+    print(f"Weekly trades — session week ending {week_date}")
+    print("Enter trades one at a time. Blank team name when finished.")
+    if positions:
+        print()
+        print(portfolio_table(positions))
+        print()
+
+    while True:
+        try:
+            raw_team = input("Team name (blank to finish): ").strip()
+        except EOFError:
+            print()
+            break
+        if not raw_team:
+            break
+
+        team = _resolve_team_name(raw_team, valid_teams)
+        if team is None:
+            print(f"  Unknown team '{raw_team}'. Examples: Cubs, Yankees, Dodgers")
+            continue
+
+        try:
+            raw_qty = input("Quantity (+ buy / - sell, e.g. +2 or -1): ").strip()
+            qty = float(raw_qty)
+            if abs(qty - round(qty)) < 1e-9:
+                qty = float(int(round(qty)))
+        except ValueError:
+            print("  Invalid quantity.")
+            continue
+
+        try:
+            price = float(input("Price: ").strip())
+        except ValueError:
+            print("  Invalid price.")
+            continue
+
+        current = positions.get(team, Position(team=team, net_position=0.0, avg_price=0.0, week_updated=""))
+        new_pos, new_avg = _apply_trade(current.net_position, current.avg_price, qty, price)
+
+        if abs(new_pos) < 1e-9:
+            positions.pop(team, None)
+        else:
+            positions[team] = Position(
+                team=team,
+                net_position=new_pos,
+                avg_price=new_avg,
+                week_updated=week_date,
+            )
+
+        append_trade_log(
+            log_path,
+            week_date=week_date,
+            team=team,
+            quantity=qty,
+            price=price,
+            net_position_after=new_pos,
+            avg_price_after=new_avg,
+        )
+
+        if abs(new_pos) < 1e-9:
+            print(f"  {team}: closed position (trade {qty:+.0f} @ {price:.2f})")
+        else:
+            print(
+                f"  {team}: trade {qty:+.0f} @ {price:.2f} → "
+                f"net {new_pos:+.0f} @ avg {new_avg:.2f}"
+            )
+        print()
+
+    save_positions(positions_path, positions)
+    print(f"Saved positions to {positions_path}")
+    print(f"Appended trades to {log_path}")
+    print()
+    print(portfolio_table(positions))
+
+    settlement_path = out / "settlement_results_combined.csv"
+    combined = _load_combined_settlement_from_csv(settlement_path)
+    if combined:
+        print(portfolio_vs_model_table(positions, combined))
+
+
 # ============================================================================
 # CLI
 # ============================================================================
@@ -2284,6 +3352,81 @@ def main() -> None:
         help="Reuse combined_probs.csv in output-dir if present",
     )
 
+    run_all_parser = subparsers.add_parser(
+        "run-all",
+        help="Settlement + one-week forecast + spreads/baskets",
+    )
+    run_all_parser.add_argument("--season", type=int, default=date.today().year)
+    run_all_parser.add_argument("--simulations", type=int, default=DEFAULT_SIMULATIONS)
+    run_all_parser.add_argument("--output-dir", default=".")
+    run_all_parser.add_argument("--seed", type=int, default=42)
+    run_all_parser.add_argument("--probs-input", default=None)
+    run_all_parser.add_argument("--skip-fetch", action="store_true")
+    run_all_parser.add_argument("--outer", type=int, default=DEFAULT_ONE_WEEK_OUTER)
+    run_all_parser.add_argument("--inner", type=int, default=DEFAULT_ONE_WEEK_INNER)
+
+    one_week_parser = subparsers.add_parser(
+        "one-week",
+        help="One-week TV forecast (ESPN week + combined remainder)",
+    )
+    one_week_parser.add_argument("--output-dir", default=".")
+    one_week_parser.add_argument("--output", default="one_week_tv.csv")
+    one_week_parser.add_argument("--probs-input", default=None)
+    one_week_parser.add_argument("--skip-fetch", action="store_true")
+    one_week_parser.add_argument("--season", type=int, default=None)
+    one_week_parser.add_argument("--settlement-sims", type=int, default=DEFAULT_SIMULATIONS)
+    one_week_parser.add_argument("--outer", type=int, default=DEFAULT_ONE_WEEK_OUTER)
+    one_week_parser.add_argument("--inner", type=int, default=DEFAULT_ONE_WEEK_INNER)
+    one_week_parser.add_argument("--seed", type=int, default=42)
+    one_week_parser.add_argument(
+        "--boundary-only",
+        action="store_true",
+        help="Print only teams near a settlement boundary (25/50/75/100)",
+    )
+
+    spreads_parser = subparsers.add_parser(
+        "spreads",
+        help="Bottom/top baskets + middle spreads (needs combined_probs.csv)",
+    )
+    spreads_parser.add_argument("--output-dir", default=".")
+    spreads_parser.add_argument("--output", default="spreads_forecast.csv")
+    spreads_parser.add_argument("--probs-input", default=None)
+    spreads_parser.add_argument("--one-week-input", default="one_week_tv.csv")
+    spreads_parser.add_argument("--skip-fetch", action="store_true")
+    spreads_parser.add_argument("--season", type=int, default=None)
+    spreads_parser.add_argument("--simulations", type=int, default=DEFAULT_SIMULATIONS)
+    spreads_parser.add_argument("--one-week-outer", type=int, default=DEFAULT_ONE_WEEK_OUTER)
+    spreads_parser.add_argument("--one-week-inner", type=int, default=DEFAULT_ONE_WEEK_INNER)
+    spreads_parser.add_argument("--seed", type=int, default=42)
+    spreads_parser.add_argument(
+        "--resim-settlement",
+        action="store_true",
+        help="Re-run combined settlement when generating one_week_tv.csv inline",
+    )
+
+    trades_parser = subparsers.add_parser(
+        "trades",
+        help="Enter weekly trades interactively (saved to positions.csv)",
+    )
+    trades_parser.add_argument("--output-dir", default=".", help="Directory for CSV outputs")
+    trades_parser.add_argument("--season", type=int, default=None)
+    trades_parser.add_argument(
+        "--week",
+        default=None,
+        help="Session week date (ISO); defaults to next Monday 4pm ET session",
+    )
+
+    positions_parser = subparsers.add_parser(
+        "positions",
+        help="Show saved portfolio positions from positions.csv",
+    )
+    positions_parser.add_argument("--output-dir", default=".")
+    positions_parser.add_argument(
+        "--with-tv",
+        action="store_true",
+        help="Include combined model TV and mark-to-market PnL",
+    )
+
     standings_parser = subparsers.add_parser("standings", help="Print current standings")
     standings_parser.add_argument("--season", type=int, default=date.today().year)
     standings_parser.add_argument("--league", choices=["AL", "NL", "both"], default="both")
@@ -2327,6 +3470,49 @@ def main() -> None:
         )
         print()
         print(all_settlement_tables(results_by_source))
+        _print_portfolio_if_exists(Path(args.output_dir), results_by_source.get("combined"))
+        return
+
+    if args.command == "run-all":
+        results_by_source = run_pipeline(
+            season=args.season,
+            simulations=args.simulations,
+            output_dir=args.output_dir,
+            seed=args.seed,
+            skip_fetch=args.skip_fetch,
+            combined_input=args.probs_input,
+        )
+        print()
+        print(all_settlement_tables(results_by_source))
+        args.probs_input = args.probs_input or str(Path(args.output_dir) / "combined_probs.csv")
+        args.settlement_sims = args.simulations
+        args.output = "one_week_tv.csv"
+        cmd_one_week(args)
+        print()
+        args.output = "spreads_forecast.csv"
+        args.one_week_input = "one_week_tv.csv"
+        args.combined_settlement = results_by_source["combined"]
+        cmd_spreads(args)
+        return
+
+    if args.command == "one-week":
+        if args.skip_fetch and not args.probs_input:
+            args.probs_input = str(Path(args.output_dir) / "combined_probs.csv")
+        cmd_one_week(args)
+        return
+
+    if args.command == "spreads":
+        if args.skip_fetch and not args.probs_input:
+            args.probs_input = str(Path(args.output_dir) / "combined_probs.csv")
+        cmd_spreads(args)
+        return
+
+    if args.command == "trades":
+        cmd_trades(args)
+        return
+
+    if args.command == "positions":
+        cmd_positions(args)
         return
 
     if args.command == "standings":

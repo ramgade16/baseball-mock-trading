@@ -1,0 +1,10 @@
+spread_type,division,team_a,team_b,long_team,short_team,tv_a,tv_b,market_sum_proxy,basket_tv,basket_sd,p_valid_bottom_two,p_sum_25,p_sum_50,p_sum_175,spread_ev_today,spread_sd_today,spread_ev_next_week,delta_spread_ev,one_week_divergence,correlation,action
+bottom_two,American League Central,Royals,Tigers,,,9.345333333333334,21.243350000000003,30.588683333333336,30.588683333333336,15.158849651816883,0.86396,0.85086,0.0131,,,,,,,,Near fair vs E[sum]=30.6
+bottom_two,National League West,Giants,Rockies,,,22.162583333333334,3.10425,25.266833333333334,25.266833333333334,2.7365164341630477,0.99636,0.9896,0.00676,,,,,,,,Near fair vs E[sum]=25.3
+top_two,American League East,Rays,Yankees,,,79.37875,95.31108333333334,174.68983333333335,174.68983333333333,3.727289300252636,,,,0.95774,,,,,,,Near fair vs E[sum]=174.7
+middle,American League East,,,Rays,Yankees,,,,,,,,,,-15.932333333333334,19.970803107981858,-15.69611666666657,0.23621666666676333,0.23621666666676333,-0.935242787726459,One-week spread flat (+0.2); limited
+middle,National League Central,,,Reds,Cubs,,,,,,,,,,-38.232166666666664,36.372497165135336,-37.84502083333322,0.38714583333344166,0.38714583333344166,-0.2510607189074113,One-week spread flat (+0.4); limited
+middle,National League Central,,,Cardinals,Cubs,,,,,,,,,,12.407083333333334,34.90503055663642,12.758045833333442,0.350962500000108,0.350962500000108,-0.18817073923296077,One-week spread flat (+0.4); limited
+middle,National League Central,,,Pirates,Cubs,,,,,,,,,,-10.791916666666665,39.06552970392966,-10.475695833333234,0.316220833333432,0.316220833333432,-0.16625736978247058,One-week spread flat (+0.3); limited
+middle,American League East,,,Red Sox,Orioles,,,,,,,,,,-30.225750000000005,33.76302766248163,-30.02069666666668,0.20505333333332487,0.20505333333332487,-0.35586719397946714,One-week spread flat (+0.2); limited
+middle,American League Central,,,Guardians,Twins,,,,,,,,,,45.38266666666666,40.58235398681441,45.60165833333328,0.21899166666662495,0.21899166666662495,-0.2520045813966648,One-week spread flat (+0.2); limited

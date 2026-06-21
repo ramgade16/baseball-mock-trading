@@ -1,0 +1,31 @@
+team,league,division,tv_today,tv_next_week,delta_tv,suggested_edge,week_games,expected_week_wins,avg_opponent_strength,nearest_boundary,p_cross_boundary,main_risk,action
+Angels,AL,American League West,5.818041666666668,5.750204999999986,-0.06783666666668164,3.175574411243937,0,0.0,0.0,last place (0),0.0,Near last place (0); easy week (0.0 xW/0G),Neutral
+Astros,AL,American League West,35.424533333333336,35.38372500000001,-0.04080833333332379,4.663034415440819,1,0.5783027156,0.4216972844,.500 line (25),0.0,Near .500 line (25); easy week (0.6 xW/1G),Neutral
+Athletics,AL,American League West,39.20601666666667,39.20683999999999,0.0008233333333222959,4.804500030050415,0,0.0,0.0,wild card (50),0.3,Near wild card (50); easy week (0.0 xW/0G),Neutral
+Blue Jays,AL,American League East,45.429175,45.325826666666636,-0.1033483333333649,5.636290928374008,1,0.4216972844,0.5783027156,wild card (50),0.566,Near wild card (50); tough week (0.4 xW/1G),Neutral
+Braves,NL,National League East,99.76716666666668,99.76027499999991,-0.006891666666774654,2.235244194048086,0,0.0,0.0,division winner (100),0.0,Near division winner (100); easy week (0.0 xW/0G),Neutral
+Brewers,NL,National League Central,99.72941666666667,99.71744999999997,-0.011966666666694437,2.243071633103175,1,0.6501694922,0.34983050779999997,division winner (100),0.0,Near division winner (100); easy week (0.7 xW/1G),Neutral
+Cardinals,NL,National League Central,63.03554166666667,63.138708333333355,0.10316666666668795,4.984499177615063,1,0.5756805414,0.4243194586,division lead (75),0.0,Near division lead (75); easy week (0.6 xW/1G),Neutral
+Cubs,NL,National League Central,50.95266666666667,50.70487083333325,-0.24779583333342003,6.499379219815282,1,0.541953424,0.458046576,wild card (50),0.471,Near wild card (50); mixed week (0.5 xW/1G),Neutral
+D-backs,NL,National League West,36.03,36.02722499999997,-0.0027750000000281716,4.782628957467033,1,0.4243194586,0.5756805414,.500 line (25),0.0,Near .500 line (25); tough week (0.4 xW/1G),Neutral
+Dodgers,NL,National League West,99.9935,99.99352499999999,2.4999999993724487e-05,2.037908805045794,1,0.527556624,0.472443376,division winner (100),0.0,Near division winner (100); mixed week (0.5 xW/1G),Neutral
+Giants,NL,National League West,22.211083333333335,22.208154166666656,-0.00292916666667864,2.8231918278786,0,0.0,0.0,.500 line (25),0.0,Near .500 line (25); easy week (0.0 xW/0G),Neutral
+Guardians,AL,American League Central,85.34791666666666,85.49250833333328,0.1445916666666136,5.4205015460385475,1,0.4908142541,0.5091857459,division lead (75),0.506,Near division lead (75); mixed week (0.5 xW/1G),Neutral
+Mariners,AL,American League West,79.45308333333334,79.36204166666673,-0.09104166666661229,6.039468806741201,0,0.0,0.0,division lead (75),0.0,Near division lead (75); easy week (0.0 xW/0G),Neutral
+Marlins,NL,National League East,47.0085,46.99187499999994,-0.016625000000054513,6.329218598049569,1,0.6254355831,0.3745644169,wild card (50),0.104,Near wild card (50); easy week (0.6 xW/1G),Neutral
+Mets,NL,National League East,2.947708333333334,2.9644875000000015,0.016779166666667678,3.0086225048078497,1,0.458046576,0.541953424,last place (0),0.0,Near last place (0); mixed week (0.5 xW/1G),Neutral
+Nationals,NL,National League East,52.51975,52.58412500000003,0.06437500000002672,6.135995634212533,1,0.5998214466,0.4001785534,wild card (50),0.096,Near wild card (50); easy week (0.6 xW/1G),Neutral
+Orioles,AL,American League East,37.097908333333336,36.95590500000001,-0.14200333333332793,5.55750161439601,0,0.0,0.0,.500 line (25),0.0,Near .500 line (25); easy week (0.0 xW/0G),Neutral
+Padres,NL,National League West,40.70741666666667,40.59455000000002,-0.11286666666664757,5.919707675934455,0,0.0,0.0,wild card (50),0.09,Near wild card (50); easy week (0.0 xW/0G),Neutral
+Phillies,NL,National League East,60.25775,60.236170833333354,-0.02157916666664761,5.014717779915672,1,0.4001785534,0.5998214466,wild card (50),0.0,Near wild card (50); tough week (0.4 xW/1G),Neutral
+Pirates,NL,National League Central,39.88725,39.955675000000014,0.06842500000001195,7.606274472187264,0,0.0,0.0,wild card (50),0.0,Near wild card (50); easy week (0.0 xW/0G),Neutral
+Rangers,AL,American League West,47.42348333333334,47.44074166666668,0.017258333333344922,7.174474714954604,1,0.3745644169,0.6254355831,wild card (50),0.111,Near wild card (50); tough week (0.4 xW/1G),Neutral
+Rays,AL,American League East,79.3365,79.47017500000013,0.13367500000012456,3.0687657262000876,1,0.6101708977,0.3898291023,division lead (75),0.0,Near division lead (75); easy week (0.6 xW/1G),Neutral
+Red Sox,AL,American League East,6.48875,6.5517999999999965,0.06304999999999694,3.452968507702421,0,0.0,0.0,last place (0),0.0,Near last place (0); easy week (0.0 xW/0G),Neutral
+Reds,NL,National League Central,12.3225,12.461850000000021,0.13935000000002162,5.075436083694219,1,0.34983050779999997,0.6501694922,last place (0),0.0,Near last place (0); tough week (0.3 xW/1G),Neutral
+Rockies,NL,National League West,3.07175,3.069683333333333,-0.0020666666666673272,2.780176114332527,0,0.0,0.0,last place (0),0.0,Near last place (0); easy week (0.0 xW/0G),Neutral
+Royals,AL,American League Central,9.262583333333334,9.189733333333322,-0.0728500000000114,4.381404408136678,1,0.3898291023,0.6101708977,last place (0),0.0,Near last place (0); tough week (0.4 xW/1G),Neutral
+Tigers,AL,American League Central,21.225508333333334,21.404564999999995,0.17905666666666065,4.7583499233575575,1,0.46669710100000006,0.533302899,.500 line (25),0.0,Near .500 line (25); mixed week (0.5 xW/1G),Neutral
+Twins,AL,American League Central,39.94416666666667,39.869766666666656,-0.07440000000001135,5.699567237694467,1,0.472443376,0.527556624,wild card (50),0.266,Near wild card (50); mixed week (0.5 xW/1G),Neutral
+White Sox,AL,American League Central,60.34225,60.374125,0.03187499999999943,7.217234433387626,1,0.5091857459,0.4908142541,wild card (50),0.506,Near wild card (50); mixed week (0.5 xW/1G),Neutral
+Yankees,AL,American League East,95.29933333333334,95.1967916666667,-0.10254166666663878,2.9777254477158253,1,0.533302899,0.46669710100000006,division winner (100),0.0,Near division winner (100); mixed week (0.5 xW/1G),Neutral
